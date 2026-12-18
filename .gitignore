@@ -1,0 +1,19 @@
+# Zbudowany program (publikować jako GitHub Release)
+*.exe
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# System / edytor
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+~$*
