@@ -48,6 +48,7 @@ from speaker_detector import (
     detect_participants,
     normalize_spaces,
 )
+from text_export import TranscriptText, transcript_from_package
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -546,6 +547,18 @@ class TranscriptAnonymizer:
         """Przebieg próbny: zwraca wystąpienia niejednoznaczne do weryfikacji (bez zapisu)."""
         _, report = self._process(participants, list(extras), {}, True, progress)
         return report
+
+    def preview(
+        self,
+        participants: list[Participant],
+        extras: list[ExtraSurname] = (),
+        decisions: dict | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> TranscriptText:
+        """Zanonimizowana treść dokumentu do podglądu – przetwarzana w pamięci, bez zapisu na dysk."""
+        package, _ = self._process(participants, list(extras), decisions or {}, False, progress)
+        names = expected_turn_names(self.detection, participants)
+        return transcript_from_package(package, names, self.dictionary)
 
     def anonymize(
         self,

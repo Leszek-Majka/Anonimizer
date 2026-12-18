@@ -15,6 +15,8 @@ Dokument jest przetwarzany **w całości lokalnie**. Aplikacja nie korzysta z in
 | Zachowuje strukturę | znaczniki czasu, kolejność i pełną treść wypowiedzi, tytuł, datę i czas trwania spotkania, style, akapity i pogrubienia |
 | Porządkuje odstępy | usuwa puste akapity, tabulatory i puste kolumny tabel, które zostały po awatarach |
 | Czyści dane ukryte | autora i osobę ostatnio edytującą, firmę i menedżera, komentarze, listę osób komentujących, śledzone zmiany (aktualna treść zostaje), ścieżkę szablonu |
+| Opcjonalnie zapisuje tekst do analizy AI | obok dokumentu Word pliki `NAZWA_ANON.txt` i/lub `NAZWA_ANON.md` z samą treścią: tytuł, data, a dalej wypowiedzi w postaci `[0:03] Marek N.: …` (TXT) albo `**Marek N.** (0:03): …` (Markdown), bez obrazów, formatowania i metadanych |
+| Pokazuje podgląd przed zapisem | zanonimizowana treść w zakładkach TXT i Markdown, z wyróżnionymi mówcami i miejscami, gdzie nazwisko zastąpiono inicjałem. Nic nie jest zapisywane, dopóki nie klikniesz **Zapisz** |
 | Sprawdza wynik | czy plik się otwiera, czy nie ma w nim obrazów ani nazwisk (także w wewnętrznych plikach XML), czy zgadzają się znaczniki czasu oraz liczba i kolejność wypowiedzi |
 
 Uczestnicy nie są zastępowani oznaczeniami typu „Osoba 1”. Treść wypowiedzi nie jest streszczana ani poprawiana.
@@ -61,8 +63,10 @@ python -m venv "%LOCALAPPDATA%\AnonimizatorTranskryptow\venv"
    * jeśli kilka osób będzie miało to samo imię, pojawi się ostrzeżenie. Imiona nie są wtedy zmieniane automatycznie.
 4. Opcjonalnie kliknij **Dodaj nazwisko do usunięcia**, aby dodać nazwisko, którego program nie wykrył. Domyślnie zostaje z niego pierwsza litera; możesz też podać imię, które ma je poprzedzać.
 5. Sprawdź **miejsce zapisu**. Domyślnie jest to `NAZWA_ORYGINALNA_ANON.docx` w folderze źródłowym, z nazwiskami usuniętymi także z nazwy pliku.
-6. Kliknij **Anonimizuj**. Jeżeli znajdą się wystąpienia niejednoznaczne (np. „firma Nowak Consulting”, nazwisko „Wilk” użyte jako zwykłe słowo, dwie osoby o tym samym nazwisku), otworzy się okno weryfikacji. Zaznacz te, które mają zostać zastąpione.
-7. Przeczytaj raport końcowy. Przyciski **Otwórz dokument wynikowy** i **Otwórz folder wynikowy** otwierają wynik.
+6. Opcjonalnie zaznacz **Zapisz też jako: TXT** i/lub **Markdown (.md)**. Pliki trafią obok dokumentu Word, pod tą samą nazwą (`NAZWA_ANON.txt`, `NAZWA_ANON.md`). Przydają się do dalszej analizy, np. do wklejenia lub wgrania do narzędzia AI.
+7. Kliknij **Anonimizuj**. Jeżeli znajdą się wystąpienia niejednoznaczne (np. „firma Nowak Consulting”, nazwisko „Wilk” użyte jako zwykłe słowo, dwie osoby o tym samym nazwisku), otworzy się okno weryfikacji. Zaznacz te, które mają zostać zastąpione.
+8. Gdy pole **Pokaż podgląd przed zapisem** jest zaznaczone (domyślnie tak), otworzy się okno podglądu z zanonimizowaną treścią. Przejrzyj ją i kliknij **Zapisz** albo **Anuluj**, żeby wrócić i poprawić imiona. Przycisk **Kopiuj do schowka** kopiuje tekst z bieżącej zakładki.
+9. Przeczytaj raport końcowy. Przyciski **Otwórz dokument wynikowy** i **Otwórz folder wynikowy** otwierają wynik.
 
 ### Rozbudowujący się słownik imion
 
@@ -80,6 +84,7 @@ Komunikat o pełnym powodzeniu pojawia się tylko wtedy, gdy walidacja nie znala
 * Pliku wynikowego nie można zapisać pod ścieżką pliku źródłowego.
 * Przed nadpisaniem istniejącego pliku wynikowego aplikacja prosi o potwierdzenie.
 * Wynik jest najpierw zapisywany do pliku tymczasowego w folderze docelowym, a potem podmieniany jednym ruchem. Plik tymczasowy jest zawsze usuwany, także po błędzie.
+* Pliki TXT i Markdown są tworzone z zapisanego, zanonimizowanego dokumentu, a więc zawierają dokładnie tę treść, którą sprawdził walidator. Obejmują główną treść dokumentu, bez nagłówków, stopek i metadanych. Jeśli walidacja wykryje problem, raport przypomina, żeby sprawdzić te pliki przed przekazaniem dalej.
 * Aplikacja nie zapisuje ustawień, logów ani mapowania imion i nazwisk. Dane istnieją tylko w pamięci podczas pracy programu. Jedynym zapisywanym plikiem jest słownik użytkownika z samymi imionami (patrz wyżej).
 * Brak komunikacji sieciowej.
 
@@ -120,9 +125,10 @@ Testy obejmują:
 * wykrywanie innych osób wymienionych w treści i brak fałszywych trafień dla zwykłych słów,
 * rozbudowujący się słownik imion,
 * pełny przebieg na syntetycznych transkryptach: obrazy, metadane, komentarze, śledzone zmiany, nagłówki i stopki, układ tabelaryczny, nazwiska dodane ręcznie, decyzje w oknie weryfikacji,
+* eksport do TXT i Markdown: format, brak nazwisk, zgodność liczby wypowiedzi, zgodność podglądu z zapisanym plikiem, zdania kończące się godziną, znaki specjalne Markdown,
 * walidator, który musi wykryć celowo pozostawione nazwiska, obrazy, brakujące znaczniki czasu i uszkodzony plik,
 * wydajność: 2000 wypowiedzi z 2000 awatarami,
-* test dymny interfejsu graficznego.
+* testy dymne interfejsu graficznego, także podglądu z zapisem i anulowaniem.
 
 ## Przykładowe dokumenty
 
@@ -143,6 +149,7 @@ Anonimizator/
 ├── speaker_detector.py  – wykrywanie uczestników i wypowiedzi
 ├── docx_cleaner.py      – usuwanie obrazów, komentarzy, zmian, metadanych
 ├── validator.py         – walidacja pliku wynikowego i raport końcowy
+├── text_export.py       – eksport treści do TXT i Markdown (także do podglądu)
 ├── name_forms.py        – słownik imion i odmiana imion i nazwisk
 ├── ooxml.py             – obsługa pakietu DOCX i tekstu rozbitego na fragmenty XML
 ├── resources/

@@ -50,6 +50,7 @@ def test_gui_full_run_without_ambiguities(app, tmp_path):
     app.load_source(str(source))
     assert pump(app, lambda: not app.busy and app.rows)
     app.rows[1].name_var.set("Ania")
+    app.preview_var.set(False)
     output = tmp_path / "wynik.docx"
     app._set_output(output, auto=False)
     app.start_anonymization()
@@ -59,3 +60,60 @@ def test_gui_full_run_without_ambiguities(app, tmp_path):
     assert "Usunięte obrazy: 4" in report
     assert "pomyślnie" in app.result_label.cget("text")
     assert str(app.open_doc_button.cget("state")) == "normal"
+
+
+def test_gui_preview_then_save_with_text_exports(app, tmp_path):
+    source = build_transcript(tmp_path / "zrodlo.docx", BASIC_ENTRIES)
+    app.load_source(str(source))
+    assert pump(app, lambda: not app.busy and app.rows)
+    output = tmp_path / "wynik.docx"
+    app._set_output(output, auto=False)
+    app.export_txt_var.set(True)
+    app.export_md_var.set(True)
+    app.preview_var.set(True)
+    seen = {}
+
+    def accept_preview():
+        dialog = app.preview_dialog
+        if dialog is None:
+            app.after(50, accept_preview)
+            return
+        seen["tabs"] = list(dialog.tab_formats)
+        seen["txt"] = dialog.texts["txt"]
+        assert not output.exists()  # podgląd niczego nie zapisuje
+        dialog._accept()
+
+    app.after(50, accept_preview)
+    app.start_anonymization()
+    assert pump(app, lambda: not app.busy and app.result_path is not None, timeout=60)
+    assert seen["tabs"] == ["TXT (.txt)", "Markdown (.md)"]
+    assert "[0:03] Marek N.: Przejdźmy" in seen["txt"]
+    assert output.exists()
+    txt, md = tmp_path / "wynik.txt", tmp_path / "wynik.md"
+    assert txt.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == seen["txt"]
+    assert "**Marek N.** (0:03)" in md.read_text(encoding="utf-8-sig")
+    assert "Pliki tekstowe:" in app.report_box.get("1.0", "end")
+    app.export_txt_var.set(False)
+    app.export_md_var.set(False)
+
+
+def test_gui_preview_cancel_writes_nothing(app, tmp_path):
+    source = build_transcript(tmp_path / "zrodlo.docx", BASIC_ENTRIES)
+    app.load_source(str(source))
+    assert pump(app, lambda: not app.busy and app.rows)
+    output = tmp_path / "wynik.docx"
+    app._set_output(output, auto=False)
+    app.export_txt_var.set(True)
+    app.preview_var.set(True)
+
+    def cancel_preview():
+        if app.preview_dialog is None:
+            app.after(50, cancel_preview)
+            return
+        app.preview_dialog.destroy()
+
+    app.after(50, cancel_preview)
+    app.start_anonymization()
+    assert pump(app, lambda: not app.busy and "anulowany" in app.progress_label.cget("text"), timeout=60)
+    assert not output.exists() and not (tmp_path / "wynik.txt").exists()
+    app.export_txt_var.set(False)
