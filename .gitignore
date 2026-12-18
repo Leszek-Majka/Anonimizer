@@ -17,3 +17,8 @@ desktop.ini
 .vscode/
 .idea/
 ~$*
+
+# Wyniki anonimizacji (pliki robocze, nie do repozytorium)
+*_ANON.docx
+*_ANON.txt
+*_ANON.md

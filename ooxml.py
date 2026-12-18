@@ -13,6 +13,7 @@ Wszystkie operacje są wykonywane lokalnie, w pamięci i na dysku użytkownika.
 
 from __future__ import annotations
 
+import io
 import os
 import posixpath
 import sys
@@ -282,14 +283,26 @@ class DocxError(Exception):
 class DocxPackage:
     """Widok archiwum DOCX z leniwym parsowaniem części XML."""
 
-    def __init__(self, path: str | os.PathLike) -> None:
-        self.path = Path(path)
-        if not self.path.is_file():
-            raise DocxError(f"Nie znaleziono pliku: {self.path}")
-        if not zipfile.is_zipfile(self.path):
-            raise DocxError("Plik nie jest prawidłowym dokumentem DOCX (to nie jest archiwum Open XML).")
-        with zipfile.ZipFile(self.path) as archive:
-            self._infos = archive.infolist()
+    def __init__(self, path: str | os.PathLike | None = None, *, data: bytes | None = None) -> None:
+        """Otwiera pakiet z pliku albo z bajtów w pamięci (``data``).
+
+        Pakiet z ``data`` nie zależy od pliku na dysku: późniejsza zmiana pliku
+        źródłowego nie wpływa ani na odczyt, ani na zapis.
+        """
+        if data is None:
+            if path is None:
+                raise ValueError("Podaj ścieżkę albo dane dokumentu.")
+            self.path = Path(path)
+            if not self.path.is_file():
+                raise DocxError(f"Nie znaleziono pliku: {self.path}")
+        else:
+            self.path = Path(path) if path is not None else Path("dokument.docx")
+        self._data = data
+        try:
+            with self._open() as archive:
+                self._infos = archive.infolist()
+        except zipfile.BadZipFile as exc:
+            raise DocxError("Plik nie jest prawidłowym dokumentem DOCX (to nie jest archiwum Open XML).") from exc
         self._names = [info.filename for info in self._infos]
         self._name_set = set(self._names)
         if "[Content_Types].xml" not in self._name_set:
@@ -301,6 +314,21 @@ class DocxPackage:
         self.main_part = self._find_main_part()
         if self.main_part not in self._name_set:
             raise DocxError("Dokument nie zawiera treści Word (brak word/document.xml).")
+
+    @classmethod
+    def snapshot(cls, path: str | os.PathLike) -> "DocxPackage":
+        """Wczytuje cały plik do pamięci i otwiera go jako pakiet niezależny od dysku."""
+        source = Path(path)
+        if not source.is_file():
+            raise DocxError(f"Nie znaleziono pliku: {source}")
+        return cls(source, data=source.read_bytes())
+
+    @property
+    def data(self) -> bytes | None:
+        return self._data
+
+    def _open(self) -> zipfile.ZipFile:
+        return zipfile.ZipFile(io.BytesIO(self._data) if self._data is not None else self.path)
 
     # -- informacje o częściach ------------------------------------------------
     def names(self) -> list[str]:
@@ -316,7 +344,7 @@ class DocxPackage:
     def read_bytes(self, name: str) -> bytes:
         if name in self._bytes:
             return self._bytes[name]
-        with zipfile.ZipFile(self.path) as archive:
+        with self._open() as archive:
             data = archive.read(name)
         if self.is_xml_name(name):
             self._bytes[name] = data
@@ -378,42 +406,54 @@ class DocxPackage:
         return [n for n in self.names() if n.endswith(".rels")]
 
     # -- zapis -----------------------------------------------------------------
+    def to_bytes(self) -> bytes:
+        """Pakiet wynikowy (z wprowadzonymi zmianami) jako bajty archiwum DOCX."""
+        buffer = io.BytesIO()
+        self._write(buffer)
+        return buffer.getvalue()
+
     def save(self, output_path: str | os.PathLike) -> None:
         """Zapisuje pakiet do pliku tymczasowego, a następnie atomowo go podmienia."""
-        output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        handle, tmp_name = tempfile.mkstemp(prefix=".~anon_", suffix=".tmp", dir=str(output.parent))
-        os.close(handle)
-        tmp_path = Path(tmp_name)
-        try:
-            with zipfile.ZipFile(self.path) as source, zipfile.ZipFile(
-                tmp_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
-            ) as target:
-                for info in self._infos:
-                    name = info.filename
-                    if name in self._removed:
-                        continue
-                    new_info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-                    new_info.compress_type = zipfile.ZIP_DEFLATED
-                    new_info.external_attr = info.external_attr
-                    if name in self._modified and name in self._xml:
-                        target.writestr(new_info, serialize_xml(self._xml[name]))
-                    elif name.endswith("/"):
-                        continue
-                    else:
-                        with source.open(info) as src, target.open(new_info, "w", force_zip64=True) as dst:
-                            while True:
-                                chunk = src.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                dst.write(chunk)
-            _replace_with_retry(tmp_path, output)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        write_bytes_atomic(output_path, self.to_bytes())
+
+    def _write(self, stream) -> None:
+        with self._open() as source, zipfile.ZipFile(
+            stream, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
+        ) as target:
+            for info in self._infos:
+                name = info.filename
+                if name in self._removed or name.endswith("/"):
+                    continue
+                new_info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                new_info.compress_type = zipfile.ZIP_DEFLATED
+                new_info.external_attr = info.external_attr
+                if name in self._modified and name in self._xml:
+                    target.writestr(new_info, serialize_xml(self._xml[name]))
+                    continue
+                with source.open(info) as src, target.open(new_info, "w", force_zip64=True) as dst:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+
+
+def write_bytes_atomic(output_path: str | os.PathLike, data: bytes) -> None:
+    """Zapis przez plik tymczasowy w folderze docelowym i podmianę jednym ruchem."""
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(prefix=".~anon_", suffix=".tmp", dir=str(output.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        _replace_with_retry(tmp_path, output)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _replace_with_retry(source: Path, target: Path, attempts: int = 20, delay: float = 0.15) -> None:

@@ -12,6 +12,7 @@ PESEL, pary „Imię Nazwisko” spoza listy uczestników).
 
 from __future__ import annotations
 
+import io
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -38,6 +39,8 @@ class ValidationResult:
     image_details: list[str] = field(default_factory=list)
     surname_hits: list[tuple[str, str]] = field(default_factory=list)
     xml_surname_hits: list[tuple[str, str]] = field(default_factory=list)
+    # Słowa pisane małą literą, które brzmią jak nazwisko, ale są też zwykłymi słowami („wilk”)
+    word_hits: list[tuple[str, str]] = field(default_factory=list)
     timestamps_ok: bool = True
     turns_ok: bool = True
     source_turns: int = 0
@@ -67,22 +70,27 @@ def validate_output(
     source_turns: list[SpeakerTurn],
     expected_names: list[str],
     replacer: NameReplacer,
+    data: bytes | None = None,
 ) -> ValidationResult:
-    """Pełna walidacja pliku wynikowego."""
+    """Pełna walidacja pliku wynikowego.
+
+    ``data`` – dokument wynikowy w pamięci (jeszcze niezapisany); ``output_path`` służy
+    wtedy tylko do sprawdzenia nazwy pliku.
+    """
     result = ValidationResult(source_turns=len(source_turns))
     output = Path(output_path)
     dictionary = load_dictionary()
 
     # 1. Poprawność archiwum i możliwość otwarcia
     try:
-        with zipfile.ZipFile(output) as archive:
+        with zipfile.ZipFile(io.BytesIO(data) if data is not None else output) as archive:
             bad = archive.testzip()
             if bad:
                 result.errors.append(f"Uszkodzony wpis archiwum: {bad}")
         import docx  # python-docx
 
-        docx.Document(str(output))
-        package = DocxPackage(output)
+        docx.Document(io.BytesIO(data) if data is not None else str(output))
+        package = DocxPackage(output, data=data)
         for name in package.names():
             if package.is_xml_name(name):
                 package.xml(name)
@@ -120,9 +128,18 @@ def validate_output(
         result.errors.append(f"Dokument nadal zawiera obrazy ({result.images_remaining}).")
 
     # 3. Nazwiska w treści, nagłówkach, stopkach, metadanych i nazwie pliku
+    # Tekst jest sprawdzany bez względu na wielkość liter („nowaka”, „NOWAK”); surowy XML
+    # (nazwy znaczników i atrybutów) – z zachowaniem wielkości liter, żeby uniknąć fałszywych trafień.
     regex = replacer.surname_regex
+    exact = replacer.surname_regex_exact
     parts = text_parts(package)
     pii_texts: list[str] = []
+
+    def check_text(location: str, text: str, describe) -> None:
+        for match in regex.finditer(text):
+            target = result.word_hits if replacer.is_probable_common_word(match.group(0)) else result.surname_hits
+            target.append((location, describe(text, match)))
+
     if regex is not None:
         for part in parts:
             root = package.xml(part)
@@ -131,25 +148,22 @@ def validate_output(
                 if not text:
                     continue
                 pii_texts.append(text)
-                for match in regex.finditer(text):
-                    result.surname_hits.append((part, _context(text, match.start(), match.end())))
+                check_text(part, text, lambda t, m: _context(t, m.start(), m.end()))
             for instr in root.iter(W_INSTR):
-                for match in regex.finditer(instr.text or ""):
-                    result.surname_hits.append((part, f"kod pola: {match.group(0)}"))
+                check_text(part, instr.text or "", lambda t, m: f"kod pola: {m.group(0)}")
             for element in root.iter():
                 if not isinstance(element.tag, str):
                     continue
                 for value in element.attrib.values():
-                    for match in regex.finditer(value):
+                    for match in exact.finditer(value):
                         result.xml_surname_hits.append((part, f"atrybut: {match.group(0)}"))
-        for match in regex.finditer(output.stem):
-            result.surname_hits.append(("nazwa pliku", match.group(0)))
+        check_text("nazwa pliku", output.stem, lambda t, m: m.group(0))
         # 4. Pozostałe wewnętrzne pliki XML (metadane, ustawienia, relacje, customXml…)
         for name in package.names():
             if name in parts or not package.is_xml_name(name):
                 continue
             raw = package.read_bytes(name).decode("utf-8", errors="replace")
-            for match in regex.finditer(raw):
+            for match in exact.finditer(raw):
                 result.xml_surname_hits.append((name, match.group(0)))
     else:
         for part in parts:
@@ -163,6 +177,11 @@ def validate_output(
     if result.xml_surname_hits:
         result.errors.append(
             f"Nazwiska uczestników pozostały w wewnętrznych plikach XML ({len(result.xml_surname_hits)} wystąpień)."
+        )
+    if result.word_hits:
+        result.warnings.append(
+            f"Słowa pisane małą literą, które mogą być nazwiskami ({len(result.word_hits)}) – sprawdź, czy to "
+            "zwykłe słowa: " + "; ".join(context for _, context in result.word_hits[:10])
         )
 
     # 5. Znaczniki czasu, liczba i kolejność wypowiedzi

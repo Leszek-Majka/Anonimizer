@@ -16,7 +16,7 @@ Dokument jest przetwarzany **w całości lokalnie**. Aplikacja nie korzysta z in
 | Porządkuje odstępy | usuwa puste akapity, tabulatory i puste kolumny tabel, które zostały po awatarach |
 | Czyści dane ukryte | autora i osobę ostatnio edytującą, firmę i menedżera, komentarze, listę osób komentujących, śledzone zmiany (aktualna treść zostaje), ścieżkę szablonu |
 | Opcjonalnie zapisuje tekst do analizy AI | obok dokumentu Word pliki `NAZWA_ANON.txt` i/lub `NAZWA_ANON.md` z samą treścią: tytuł, data, a dalej wypowiedzi w postaci `[0:03] Marek N.: …` (TXT) albo `**Marek N.** (0:03): …` (Markdown), bez obrazów, formatowania i metadanych |
-| Pokazuje podgląd przed zapisem | zanonimizowana treść w zakładkach TXT i Markdown, z wyróżnionymi mówcami i miejscami, gdzie nazwisko zastąpiono inicjałem. Nic nie jest zapisywane, dopóki nie klikniesz **Zapisz** |
+| Pokazuje podgląd przed zapisem | zanonimizowana i już zwalidowana treść w zakładkach TXT i Markdown. Mówcy i inicjały są wyróżnione kolorem, nazwiska, które zostały w tekście, na czerwono. Po kliknięciu **Zapisz** trafia na dysk dokładnie ta treść, którą widać w podglądzie |
 | Sprawdza wynik | czy plik się otwiera, czy nie ma w nim obrazów ani nazwisk (także w wewnętrznych plikach XML), czy zgadzają się znaczniki czasu oraz liczba i kolejność wypowiedzi |
 
 Uczestnicy nie są zastępowani oznaczeniami typu „Osoba 1”. Treść wypowiedzi nie jest streszczana ani poprawiana.
@@ -65,7 +65,9 @@ python -m venv "%LOCALAPPDATA%\AnonimizatorTranskryptow\venv"
 5. Sprawdź **miejsce zapisu**. Domyślnie jest to `NAZWA_ORYGINALNA_ANON.docx` w folderze źródłowym, z nazwiskami usuniętymi także z nazwy pliku.
 6. Opcjonalnie zaznacz **Zapisz też jako: TXT** i/lub **Markdown (.md)**. Pliki trafią obok dokumentu Word, pod tą samą nazwą (`NAZWA_ANON.txt`, `NAZWA_ANON.md`). Przydają się do dalszej analizy, np. do wklejenia lub wgrania do narzędzia AI.
 7. Kliknij **Anonimizuj**. Jeżeli znajdą się wystąpienia niejednoznaczne (np. „firma Nowak Consulting”, nazwisko „Wilk” użyte jako zwykłe słowo, dwie osoby o tym samym nazwisku), otworzy się okno weryfikacji. Zaznacz te, które mają zostać zastąpione.
-8. Gdy pole **Pokaż podgląd przed zapisem** jest zaznaczone (domyślnie tak), otworzy się okno podglądu z zanonimizowaną treścią. Przejrzyj ją i kliknij **Zapisz** albo **Anuluj**, żeby wrócić i poprawić imiona. Przycisk **Kopiuj do schowka** kopiuje tekst z bieżącej zakładki.
+8. Gdy pole **Pokaż podgląd przed zapisem** jest zaznaczone (domyślnie tak), otworzy się okno podglądu z zanonimizowaną treścią i wynikiem walidacji. Przejrzyj ją i kliknij **Zapisz** albo **Anuluj**, żeby wrócić i poprawić imiona. Przycisk **Kopiuj do schowka** kopiuje tekst z bieżącej zakładki.
+   * Jeśli walidacja wykryła nazwiska (np. świadomie pozostawioną nazwę „Nowak Consulting”), kopiowanie i zapis plików TXT/Markdown są zablokowane. Można je odblokować polem *Sprawdziłem: pozostawione nazwiska są zamierzone*. Dokument Word zapisuje się w obu przypadkach, a raport opisuje problemy.
+   * Bez podglądu pliki TXT/Markdown są zapisywane tylko wtedy, gdy walidacja nie wykryła problemów.
 9. Przeczytaj raport końcowy. Przyciski **Otwórz dokument wynikowy** i **Otwórz folder wynikowy** otwierają wynik.
 
 ### Rozbudowujący się słownik imion
@@ -84,7 +86,8 @@ Komunikat o pełnym powodzeniu pojawia się tylko wtedy, gdy walidacja nie znala
 * Pliku wynikowego nie można zapisać pod ścieżką pliku źródłowego.
 * Przed nadpisaniem istniejącego pliku wynikowego aplikacja prosi o potwierdzenie.
 * Wynik jest najpierw zapisywany do pliku tymczasowego w folderze docelowym, a potem podmieniany jednym ruchem. Plik tymczasowy jest zawsze usuwany, także po błędzie.
-* Pliki TXT i Markdown są tworzone z zapisanego, zanonimizowanego dokumentu, a więc zawierają dokładnie tę treść, którą sprawdził walidator. Obejmują główną treść dokumentu, bez nagłówków, stopek i metadanych. Jeśli walidacja wykryje problem, raport przypomina, żeby sprawdzić te pliki przed przekazaniem dalej.
+* Dokument źródłowy jest wczytywany do pamięci raz, przy otwarciu. Anonimizacja odbywa się w pamięci, wynik jest walidowany, pokazywany w podglądzie i dopiero potem zapisywany, bez ponownego przetwarzania. Zmiana pliku źródłowego po jego wczytaniu nie wpływa na wynik.
+* Pliki TXT i Markdown powstają z tego samego, zwalidowanego dokumentu. Obejmują główną treść, bez nagłówków, stopek i metadanych. Nie są zapisywane, jeśli walidacja wykryła problemy, chyba że świadomie zatwierdzisz je w podglądzie.
 * Aplikacja nie zapisuje ustawień, logów ani mapowania imion i nazwisk. Dane istnieją tylko w pamięci podczas pracy programu. Jedynym zapisywanym plikiem jest słownik użytkownika z samymi imionami (patrz wyżej).
 * Brak komunikacji sieciowej.
 
@@ -125,10 +128,11 @@ Testy obejmują:
 * wykrywanie innych osób wymienionych w treści i brak fałszywych trafień dla zwykłych słów,
 * rozbudowujący się słownik imion,
 * pełny przebieg na syntetycznych transkryptach: obrazy, metadane, komentarze, śledzone zmiany, nagłówki i stopki, układ tabelaryczny, nazwiska dodane ręcznie, decyzje w oknie weryfikacji,
-* eksport do TXT i Markdown: format, brak nazwisk, zgodność liczby wypowiedzi, zgodność podglądu z zapisanym plikiem, zdania kończące się godziną, znaki specjalne Markdown,
+* eksport do TXT i Markdown: format, brak nazwisk, zgodność liczby wypowiedzi, zgodność podglądu z zapisanym plikiem (także po zmianie pliku źródłowego), zdania kończące się godziną, znaki specjalne Markdown,
+* nazwiska zapisane małymi i wielkimi literami: weryfikacja, wykrywanie przez walidator, popularne słowa jako ostrzeżenie,
 * walidator, który musi wykryć celowo pozostawione nazwiska, obrazy, brakujące znaczniki czasu i uszkodzony plik,
 * wydajność: 2000 wypowiedzi z 2000 awatarami,
-* testy dymne interfejsu graficznego, także podglądu z zapisem i anulowaniem.
+* testy dymne interfejsu graficznego: podgląd z zapisem i anulowaniem, blokada kopiowania i eksportu po nieudanej walidacji.
 
 ## Przykładowe dokumenty
 
@@ -180,6 +184,7 @@ Anonimizator/
 
 ## Ograniczenia
 
+* Nazwiska zapisane w nietypowej wielkości liter (np. „nowaka”, „NOWAK”) są wyszukiwane, ale nie są zamieniane automatycznie, bo mogą być zwykłymi słowami. Trafiają do okna weryfikacji, w którym są wstępnie zaznaczone, chyba że nazwisko jest też popularnym słowem (np. „wilk”). Walidator wykrywa takie nazwiska bez względu na wielkość liter. Popularne słowa pisane małą literą zgłasza jako ostrzeżenie, a nie błąd.
 * Odmiana nazwisk jest heurystyczna i obejmuje najczęstsze polskie wzorce. Rzadkie formy mogą nie zostać rozpoznane. Walidator wykrywa wtedy pozostałe nazwisko i nie zgłasza pełnego powodzenia.
 * Gdy forma przypadka jest niejednoznaczna (np. *Kowalskim* to narzędnik albo miejscownik), wstawiana jest najczęstsza forma imienia.
 * Obsługiwany jest format `.docx`. Starsze pliki `.doc` trzeba najpierw zapisać jako `.docx`.

@@ -39,7 +39,7 @@ from name_forms import (
     surname_forms,
     surname_initials,
 )
-from ooxml import W_INSTR, W_P, DocxError, DocxPackage, ParagraphText
+from ooxml import W_INSTR, W_P, DocxError, DocxPackage, ParagraphText, write_bytes_atomic
 from speaker_detector import (
     ROLE_MENTIONED,
     ROLE_SPEAKER,
@@ -91,6 +91,7 @@ class Candidate:
     replacement: str
     kind: str
     reason: str | None = None
+    suggested: bool = False  # czy w oknie weryfikacji zaznaczyć zamianę domyślnie
 
 
 @dataclass
@@ -104,6 +105,7 @@ class Occurrence:
     context_after: str
     replacement: str
     reason: str
+    suggested: bool = False
 
     @property
     def context(self) -> str:
@@ -270,15 +272,27 @@ class NameReplacer:
                 self._other_first_forms |= first_name_all_forms(token, gender)
 
         alternatives = label_alts + full_alts + extra_alts + surname_alts
-        self._regex = re.compile("|".join(alternatives)) if alternatives else None
-        validation_forms = {f for f in self._all_surname_forms if f not in self._display_forms}
-        self.surname_regex = (
-            re.compile(rf"{B_START}(?:{_alternation(validation_forms)}){B_END}") if validation_forms else None
-        )
+        # Wyszukiwanie bez względu na wielkość liter („nowaka”, „NOWAK”); wystąpienia w innej
+        # wielkości liter niż oczekiwana nie są zamieniane automatycznie, tylko trafiają do weryfikacji.
+        pattern = "|".join(alternatives)
+        self._regex = re.compile(pattern, re.IGNORECASE) if alternatives else None
+        self._regex_exact = re.compile(pattern) if alternatives else None
+        self.validation_forms = {f for f in self._all_surname_forms if f not in self._display_forms}
+        validation_pattern = rf"{B_START}(?:{_alternation(self.validation_forms)}){B_END}"
+        self.surname_regex = re.compile(validation_pattern, re.IGNORECASE) if self.validation_forms else None
+        self.surname_regex_exact = re.compile(validation_pattern) if self.validation_forms else None
 
     @property
     def has_rules(self) -> bool:
         return self._regex is not None
+
+    def is_probable_common_word(self, word: str) -> bool:
+        """Trafienie walidacji, które jest raczej zwykłym słowem niż nazwiskiem („wilk” przy nazwisku Wilk)."""
+        return word not in self.validation_forms and word.lower() in self.dictionary.common_words
+
+    def _exact_case(self, text: str, start: int, end: int) -> bool:
+        match = self._regex_exact.match(text, start, end)
+        return match is not None and match.end() == end
 
     # ------------------------------------------------------------------
     def find(self, text: str) -> list[Candidate]:
@@ -307,6 +321,15 @@ class NameReplacer:
                 case = self._refine_case(self._case_of(matched, rule.form_cases), matched, text, start)
                 replacement = inflect_first_names(rule.display, case, rule.gender)
                 reason = self._assess(text, start, end, rule)
+            suggested = False
+            if not self._exact_case(text, start, end):
+                # Np. „nowaka” albo „NOWAK”: to może być nazwisko, ale też zwykłe słowo lub skrót
+                note = f"zapis w nietypowej wielkości liter („{matched}”) – może to być zwykłe słowo"
+                suggested = reason is None
+                if reason is None:
+                    reason = note
+                elif "wielkimi literami" not in reason:
+                    reason = f"{reason}; {note}"
             if replacement.endswith(".") and text[end:end + 1] == ".":
                 end += 1  # „…z Markiem Nowakiem.” -> „…z Markiem N.” (bez podwójnej kropki)
                 matched = text[start:end]
@@ -315,7 +338,7 @@ class NameReplacer:
                     start -= 1
                 elif end < len(text) and text[end] in " \u00A0":
                     end += 1
-            candidates.append(Candidate(start, end, matched, replacement, rule.kind, reason))
+            candidates.append(Candidate(start, end, matched, replacement, rule.kind, reason, suggested))
         return candidates
 
     @staticmethod
@@ -461,6 +484,7 @@ class _Resolver:
                                 context_after=text[candidate.end: candidate.end + 70],
                                 replacement=replacement,
                                 reason=candidate.reason,
+                                suggested=candidate.suggested,
                             )
                         )
                     continue
@@ -510,7 +534,9 @@ class TranscriptAnonymizer:
         self.source = Path(source_path)
         if self.source.suffix.lower() != ".docx":
             raise DocxError("Obsługiwane są wyłącznie dokumenty Word w formacie .docx.")
-        self._package = DocxPackage(self.source)  # walidacja struktury
+        # Plik jest wczytywany do pamięci raz. Wykrywanie, podgląd i zapis korzystają z tej samej
+        # kopii, więc zmiana pliku źródłowego po jego wczytaniu nie wpływa na wynik.
+        self._package = DocxPackage.snapshot(self.source)
         self.dictionary = load_dictionary()
         self.keep_initial = keep_initial
         self._detection: DetectionResult | None = None
@@ -548,6 +574,29 @@ class TranscriptAnonymizer:
         _, report = self._process(participants, list(extras), {}, True, progress)
         return report
 
+    def prepare(
+        self,
+        participants: list[Participant],
+        extras: list[ExtraSurname] = (),
+        decisions: dict | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> "PreparedDocument":
+        """Anonimizuje dokument w pamięci, bez zapisu na dysk.
+
+        Wynik można sprawdzić (walidacja, podgląd), a następnie zapisać metodą ``save``
+        dokładnie w tej postaci – bez ponownego przetwarzania.
+        """
+        package, report = self._process(participants, list(extras), decisions or {}, False, progress)
+        if progress:
+            progress(0.92, "Przygotowanie dokumentu wynikowego…")
+        data = package.to_bytes()
+        names = expected_turn_names(self.detection, participants)
+        return PreparedDocument(data=data, report=report, expected_names=names)
+
+    def transcript(self, prepared: "PreparedDocument") -> TranscriptText:
+        """Treść przygotowanego dokumentu do podglądu i eksportu TXT/Markdown."""
+        return transcript_from_package(DocxPackage(data=prepared.data), prepared.expected_names, self.dictionary)
+
     def preview(
         self,
         participants: list[Participant],
@@ -556,9 +605,24 @@ class TranscriptAnonymizer:
         progress: ProgressCallback | None = None,
     ) -> TranscriptText:
         """Zanonimizowana treść dokumentu do podglądu – przetwarzana w pamięci, bez zapisu na dysk."""
-        package, _ = self._process(participants, list(extras), decisions or {}, False, progress)
-        names = expected_turn_names(self.detection, participants)
-        return transcript_from_package(package, names, self.dictionary)
+        return self.transcript(self.prepare(participants, extras, decisions, progress))
+
+    def check_output_path(self, output_path: str | os.PathLike, overwrite: bool = False) -> Path:
+        output = Path(output_path)
+        if output.suffix.lower() != ".docx":
+            raise ValueError("Plik wynikowy musi mieć rozszerzenie .docx.")
+        if same_path(output, self.source):
+            raise ValueError("Plik wynikowy nie może być zapisany pod ścieżką pliku źródłowego.")
+        if output.exists() and not overwrite:
+            raise FileExistsError(f"Plik wynikowy już istnieje: {output}")
+        return output
+
+    def save(self, prepared: "PreparedDocument", output_path: str | os.PathLike, overwrite: bool = False) -> Path:
+        """Zapisuje przygotowany dokument (atomowo, przez plik tymczasowy)."""
+        output = self.check_output_path(output_path, overwrite)
+        write_bytes_atomic(output, prepared.data)
+        prepared.report.output_path = output
+        return output
 
     def anonymize(
         self,
@@ -569,19 +633,10 @@ class TranscriptAnonymizer:
         overwrite: bool = False,
         progress: ProgressCallback | None = None,
     ) -> ProcessingReport:
-        output = Path(output_path)
-        if output.suffix.lower() != ".docx":
-            raise ValueError("Plik wynikowy musi mieć rozszerzenie .docx.")
-        if same_path(output, self.source):
-            raise ValueError("Plik wynikowy nie może być zapisany pod ścieżką pliku źródłowego.")
-        if output.exists() and not overwrite:
-            raise FileExistsError(f"Plik wynikowy już istnieje: {output}")
-        package, report = self._process(participants, list(extras), decisions or {}, False, progress)
-        if progress:
-            progress(0.92, "Zapisywanie dokumentu wynikowego…")
-        package.save(output)
-        report.output_path = output
-        return report
+        self.check_output_path(output_path, overwrite)
+        prepared = self.prepare(participants, extras, decisions, progress)
+        self.save(prepared, output_path, overwrite)
+        return prepared.report
 
     def _process(self, participants, extras, decisions, collect, progress):
         def step(fraction: float, message: str) -> None:
@@ -589,7 +644,7 @@ class TranscriptAnonymizer:
                 progress(fraction, message)
 
         step(0.02, "Wczytywanie dokumentu…")
-        package = DocxPackage(self.source)
+        package = DocxPackage(self.source, data=self._package.data)
         replacer = NameReplacer(participants, extras, self.dictionary, self.keep_initial)
         speakers = [p for p in participants if p.role == ROLE_SPEAKER]
         others = [p for p in participants if p.role == ROLE_MENTIONED]
@@ -637,6 +692,15 @@ class TranscriptAnonymizer:
             report.warnings.extend(self._detection.warnings)
         step(0.9, "Przetwarzanie zakończone.")
         return package, report
+
+
+@dataclass
+class PreparedDocument:
+    """Zanonimizowany dokument w pamięci: to, co zostanie zapisane, sprawdzone i pokazane w podglądzie."""
+
+    data: bytes
+    report: ProcessingReport
+    expected_names: list[str]
 
 
 def expected_turn_names(detection: DetectionResult, participants: Iterable[Participant]) -> list[str]:

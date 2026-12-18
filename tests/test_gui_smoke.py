@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from sample_factory import BASIC_ENTRIES, build_transcript
+from sample_factory import BASIC_ENTRIES, RICH_ENTRIES, build_transcript
 
 
 @pytest.fixture(scope="module")
@@ -116,4 +116,69 @@ def test_gui_preview_cancel_writes_nothing(app, tmp_path):
     app.start_anonymization()
     assert pump(app, lambda: not app.busy and "anulowany" in app.progress_label.cget("text"), timeout=60)
     assert not output.exists() and not (tmp_path / "wynik.txt").exists()
+    app.export_txt_var.set(False)
+
+
+def _accept_review_dialogs(app, until):
+    """Zatwierdza okno weryfikacji z domyślnymi wyborami (wywoływane wewnątrz pętli zdarzeń)."""
+    def check():
+        for widget in app.winfo_children():
+            if widget.__class__.__name__ == "ReviewDialog" and hasattr(widget, "rows"):
+                widget.after(300, widget._accept)  # po zakończeniu budowy okna
+                return
+        if not until():
+            app.after(50, check)
+    app.after(50, check)
+
+
+def test_gui_skips_text_export_when_validation_fails(app, tmp_path):
+    # „firma Nowak Consulting” i „Wilk” zostają celowo bez zmian, więc walidacja zgłasza pozostałe nazwiska
+    source = build_transcript(tmp_path / "zrodlo.docx", RICH_ENTRIES)
+    app.load_source(str(source))
+    assert pump(app, lambda: not app.busy and app.rows)
+    output = tmp_path / "wynik.docx"
+    app._set_output(output, auto=False)
+    app.export_txt_var.set(True)
+    app.preview_var.set(False)
+    _accept_review_dialogs(app, lambda: app.result_path is not None)
+    app.start_anonymization()
+    assert pump(app, lambda: not app.busy and app.result_path is not None, timeout=60)
+    assert output.exists()
+    assert not (tmp_path / "wynik.txt").exists()
+    assert app.exports_skipped
+    assert "NIE zostały zapisane" in app.report_box.get("1.0", "end")
+    app.export_txt_var.set(False)
+
+
+def test_gui_preview_blocks_copy_until_leftovers_are_confirmed(app, tmp_path):
+    source = build_transcript(tmp_path / "zrodlo.docx", RICH_ENTRIES)
+    app.load_source(str(source))
+    assert pump(app, lambda: not app.busy and app.rows)
+    output = tmp_path / "wynik.docx"
+    app._set_output(output, auto=False)
+    app.export_txt_var.set(True)
+    app.preview_var.set(True)
+    seen = {}
+
+    def confirm_preview():
+        dialog = app.preview_dialog
+        if dialog is None:
+            app.after(50, confirm_preview)
+            return
+        seen["blocked"] = dialog.blocked
+        seen["copy_state"] = str(dialog.copy_button.cget("state"))
+        seen["leftovers"] = list(dialog.leftovers["txt"])
+        dialog.override_var.set(True)
+        dialog._update_state()
+        seen["copy_state_after"] = str(dialog.copy_button.cget("state"))
+        dialog._accept()
+
+    _accept_review_dialogs(app, lambda: app.preview_dialog is not None or app.result_path is not None)
+    app.after(50, confirm_preview)
+    app.start_anonymization()
+    assert pump(app, lambda: not app.busy and app.result_path is not None, timeout=60)
+    assert seen["blocked"] and seen["copy_state"] == "disabled" and seen["copy_state_after"] == "normal"
+    assert "Nowak" in seen["leftovers"]
+    assert (tmp_path / "wynik.txt").exists()
+    assert "mimo problemów walidacji" in app.report_box.get("1.0", "end")
     app.export_txt_var.set(False)

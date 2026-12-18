@@ -133,3 +133,88 @@ def test_without_initial_option(tmp_path):
     text = to_txt(transcript_from_docx(output, expected_turn_names(detection, participants)))
     assert "[0:03] Marek: Przejdźmy" in text
     assert "[1:02:15] Piotr: Zgadzam" in text
+
+
+def test_saved_document_is_exactly_the_previewed_one_even_if_source_changes(tmp_path):
+    source = build_transcript(tmp_path / "zrodlo.docx", BASIC_ENTRIES, extras=False)
+    engine = TranscriptAnonymizer(source)
+    participants = engine.detect().all_persons
+    prepared = engine.prepare(participants)
+    previewed = to_txt(engine.transcript(prepared))
+    # Plik źródłowy zmienia się po wygenerowaniu podglądu
+    changed = [("Nowak Marek", "0:03", "ZUPEŁNIE INNA TREŚĆ")] + BASIC_ENTRIES[1:]
+    build_transcript(source, changed, extras=False)
+    output = tmp_path / "wynik.docx"
+    engine.save(prepared, output)
+    assert output.read_bytes() == prepared.data
+    assert to_txt(transcript_from_docx(output, prepared.expected_names)) == previewed
+    assert "ZUPEŁNIE INNA" not in previewed
+    # Ponowne przygotowanie też korzysta z kopii wczytanej przy otwarciu dokumentu
+    assert to_txt(engine.preview(participants)) == previewed
+
+
+def test_lowercase_surnames_go_to_review_and_are_caught_by_validation(tmp_path):
+    from validator import validate_output
+
+    entries = BASIC_ENTRIES + [("Anna Kowalska", "1:05:00", "Wyślę to nowakowi, a wilk to zwykłe słowo.")]
+    source = build_transcript(tmp_path / "zrodlo.docx", entries, extras=False)
+    engine = TranscriptAnonymizer(source)
+    detection = engine.detect()
+    participants = detection.all_persons
+    plan = engine.analyze(participants)
+    lowercase = [occ for occ in plan.pending if occ.matched == "nowakowi"]
+    assert len(lowercase) == 1 and lowercase[0].suggested
+    assert lowercase[0].replacement == "Markowi N."
+    replacer = NameReplacer(participants, keep_initial=True)
+
+    # Bez decyzji użytkownika nazwisko zostaje – walidacja musi to wykryć
+    kept = engine.prepare(participants)
+    validation = validate_output(tmp_path / "wynik.docx", detection.turns, kept.expected_names, replacer,
+                                 data=kept.data)
+    assert not validation.passed
+    assert any("nowakowi" in context for _, context in validation.surname_hits)
+    assert "nowakowi" in to_txt(engine.transcript(kept))
+
+    # Zatwierdzenie wstępnie zaznaczonych propozycji usuwa nazwisko z dokumentu i eksportu
+    decisions = {occ.key: occ.replacement for occ in plan.pending if occ.suggested}
+    fixed = engine.prepare(participants, [], decisions)
+    validation = validate_output(tmp_path / "wynik.docx", detection.turns, fixed.expected_names, replacer,
+                                 data=fixed.data)
+    assert validation.passed, validation.errors
+    text = to_txt(engine.transcript(fixed))
+    assert "nowakowi" not in text.lower() and "Wyślę to Markowi N." in text
+
+
+def test_uppercase_and_lowercase_full_names_are_detected(tmp_path):
+    from validator import validate_output
+
+    entries = BASIC_ENTRIES + [("Anna Kowalska", "1:05:00", "Pisał NOWAK oraz marek nowak.")]
+    source = build_transcript(tmp_path / "zrodlo.docx", entries, extras=False)
+    engine = TranscriptAnonymizer(source)
+    detection = engine.detect()
+    participants = detection.all_persons
+    matched = {occ.matched.rstrip(".") for occ in engine.analyze(participants).pending}
+    assert {"NOWAK", "marek nowak"} <= matched
+    prepared = engine.prepare(participants)
+    validation = validate_output(tmp_path / "w.docx", detection.turns, prepared.expected_names,
+                                 NameReplacer(participants), data=prepared.data)
+    hits = " ".join(context for _, context in validation.surname_hits)
+    assert "[NOWAK]" in hits and "[nowak]" in hits
+
+
+def test_common_word_matching_surname_is_only_a_warning(tmp_path):
+    from validator import validate_output
+
+    entries = [("Wilk Tomasz", "0:03", "Na mapie zaznaczono, gdzie wilk przechodzi przez drogę."),
+               ("Anna Kowalska", "0:10", "Dziękuję.")]
+    source = build_transcript(tmp_path / "zrodlo.docx", entries, extras=False)
+    engine = TranscriptAnonymizer(source)
+    detection = engine.detect()
+    participants = detection.all_persons
+    wilk = [occ for occ in engine.analyze(participants).pending if occ.matched == "wilk"]
+    assert wilk and not wilk[0].suggested
+    prepared = engine.prepare(participants)
+    validation = validate_output(tmp_path / "w.docx", detection.turns, prepared.expected_names,
+                                 NameReplacer(participants), data=prepared.data)
+    assert validation.passed, validation.errors
+    assert validation.word_hits and any("wilk" in w for w in validation.warnings)

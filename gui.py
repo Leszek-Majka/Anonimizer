@@ -28,7 +28,6 @@ from anonymizer import (
     NameReplacer,
     TranscriptAnonymizer,
     anonymized_file_name,
-    expected_turn_names,
     names_to_learn,
     same_path,
 )
@@ -42,7 +41,6 @@ from text_export import (
     export_paths,
     export_transcript,
     render,
-    transcript_from_docx,
 )
 from validator import (
     STATUS_FAILED,
@@ -166,7 +164,8 @@ class ReviewDialog(ctk.CTkToplevel):
             f"Znaleziono {len(occurrences)} wystąpień, których nie można jednoznacznie powiązać z uczestnikiem "
             "(np. nazwa firmy, popularne słowo, kilku uczestników o tym samym nazwisku).\n"
             "Zaznacz wystąpienia, które mają zostać zastąpione. Niezaznaczone pozostaną bez zmian "
-            "i zostaną wykazane w raporcie walidacji."
+            "i zostaną wykazane w raporcie walidacji. Nazwiska zapisane małymi lub wielkimi literami "
+            "(np. „nowaka”) są zaznaczone wstępnie – odznacz je, jeśli to zwykłe słowa."
         )
         ctk.CTkLabel(self, text=intro, justify="left", wraplength=940, anchor="w").grid(
             row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
@@ -177,7 +176,7 @@ class ReviewDialog(ctk.CTkToplevel):
             ctk.CTkLabel(frame, text=header, font=ctk.CTkFont(weight="bold")).grid(
                 row=0, column=column, sticky="w", padx=6, pady=(0, 4))
         for index, occurrence in enumerate(occurrences[:MAX_REVIEW_ROWS], start=1):
-            var = ctk.BooleanVar(value=False)
+            var = ctk.BooleanVar(value=occurrence.suggested)
             replacement = ctk.StringVar(value=occurrence.replacement)
             ctk.CTkCheckBox(frame, text="", variable=var, width=24).grid(row=index, column=0, padx=6, pady=4, sticky="n")
             text = f"{occurrence.location}: {occurrence.context}\nPowód: {occurrence.reason}"
@@ -223,31 +222,51 @@ _INITIAL_RE = re.compile(r"[^\W\d_]+ [A-ZĄĆĘŁŃÓŚŹŻ]\.(?:-[A-ZĄĆĘŁŃ
 
 
 class PreviewDialog(ctk.CTkToplevel):
-    """Podgląd zanonimizowanej treści przed zapisem plików."""
+    """Podgląd zwalidowanej, zanonimizowanej treści przed zapisem plików.
 
-    def __init__(self, master, transcript, formats: list[str], files: list[Path]) -> None:
+    Treść pochodzi z dokumentu przygotowanego w pamięci – po zatwierdzeniu zapisywane
+    są dokładnie te same dane. Jeżeli walidacja wykryła problemy, pozostałe nazwiska są
+    wyróżnione na czerwono, a kopiowanie i zapis TXT/Markdown wymagają świadomego potwierdzenia.
+    """
+
+    def __init__(self, master, transcript, formats: list[str], files: list[Path], validation, replacer) -> None:
         super().__init__(master)
         self.title("Podgląd przed zapisem")
-        self.geometry("1000x700")
-        self.minsize(760, 480)
+        self.geometry("1000x720")
+        self.minsize(760, 500)
         self.accepted = False
+        self.validation_passed = validation.passed
         self.texts: dict[str, str] = {}
+        self.leftovers: dict[str, list[str]] = {}
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         speakers = ", ".join(transcript.speakers) or "brak"
         intro = (
             f"Tak będzie wyglądać treść po anonimizacji: {len(transcript.turns)} wypowiedzi. Mówcy: {speakers}.\n"
-            "Przejrzyj tekst i upewnij się, że nie zostały w nim nazwiska. Kolorem wyróżniono mówców "
-            "oraz miejsca, w których nazwisko zastąpiono inicjałem.\n"
+            "Kolorem wyróżniono mówców i miejsca, w których nazwisko zastąpiono inicjałem; na czerwono – "
+            "nazwiska, które pozostały w tekście, na pomarańczowo – słowa, które mogą być nazwiskami.\n"
             "Zostaną zapisane: " + ", ".join(path.name for path in files)
         )
         ctk.CTkLabel(self, text=intro, justify="left", wraplength=950, anchor="w").grid(
-            row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+            row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+
+        if validation.passed:
+            status, color = "Walidacja: nie wykryto nazwisk uczestników ani obrazów.", COLOR_OK
+        else:
+            status = "Walidacja wykryła problemy:\n" + "\n".join(f"• {error}" for error in validation.errors)
+            for location, context in (validation.surname_hits + validation.xml_surname_hits)[:5]:
+                status += f"\n   – {location}: {context}"
+            color = COLOR_ERROR
+        if validation.word_hits:
+            status += f"\nDo sprawdzenia: {len(validation.word_hits)} słów pisanych małą literą, które mogą być nazwiskami."
+        ctk.CTkLabel(self, text=status, justify="left", wraplength=950, anchor="w", text_color=color).grid(
+            row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
 
         self.tabs = ctk.CTkTabview(self)
-        self.tabs.grid(row=1, column=0, sticky="nsew", padx=14, pady=4)
+        self.tabs.grid(row=2, column=0, sticky="nsew", padx=14, pady=4)
         self.tab_formats: dict[str, str] = {}
+        regex = replacer.surname_regex
         for fmt in formats or [FORMAT_TXT]:
             name = f"{FORMAT_LABELS[fmt]} (.{fmt})" if formats else "Treść dokumentu"
             self.tab_formats[name] = fmt
@@ -261,21 +280,53 @@ class PreviewDialog(ctk.CTkToplevel):
             box.insert("1.0", text)
             box.tag_config("speaker", foreground="#1565c0")
             box.tag_config("anon", foreground=COLOR_OK)
+            box.tag_config("leftover", foreground="white", background=COLOR_ERROR)
+            box.tag_config("word", foreground="black", background="#ffcc80")
             for tag, pattern in (("speaker", _SPEAKER_LEAD_RE[fmt]), ("anon", _INITIAL_RE)):
                 for match in pattern.finditer(text):
                     box.tag_add(tag, f"1.0+{match.start()}c", f"1.0+{match.end()}c")
+            self.leftovers[fmt] = []
+            for match in regex.finditer(text) if regex is not None else ():
+                word = replacer.is_probable_common_word(match.group(0))
+                if not word:
+                    self.leftovers[fmt].append(match.group(0))
+                box.tag_add("word" if word else "leftover", f"1.0+{match.start()}c", f"1.0+{match.end()}c")
             box.configure(state="disabled")
 
+        self.override_var = ctk.BooleanVar(value=False)
+        self.blocked = not validation.passed or any(self.leftovers.values())
+        if self.blocked:
+            what = "zapis plików TXT/Markdown i kopiowanie" if formats else "kopiowanie"
+            ctk.CTkCheckBox(
+                self, variable=self.override_var, command=self._update_state,
+                text=f"Sprawdziłem: pozostawione nazwiska są zamierzone (np. nazwa firmy) – pozwól na {what}",
+                text_color=COLOR_ERROR,
+            ).grid(row=3, column=0, sticky="w", padx=14, pady=(4, 0))
+
         buttons = ctk.CTkFrame(self, fg_color="transparent")
-        buttons.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 12))
-        ctk.CTkButton(buttons, text="Kopiuj do schowka", width=160, command=self._copy).pack(side="left", padx=4)
+        buttons.grid(row=4, column=0, sticky="ew", padx=14, pady=(6, 12))
+        self.copy_button = ctk.CTkButton(buttons, text="Kopiuj do schowka", width=160, command=self._copy)
+        self.copy_button.pack(side="left", padx=4)
         self.copy_label = ctk.CTkLabel(buttons, text="", text_color="gray")
         self.copy_label.pack(side="left", padx=8)
         ctk.CTkButton(buttons, text="Anuluj", width=110, fg_color="gray", command=self.destroy).pack(side="right", padx=4)
         ctk.CTkButton(buttons, text="Zapisz", width=150, command=self._accept).pack(side="right", padx=4)
+        self._update_state()
         self.bind("<Escape>", lambda _: self.destroy())
         self.transient(master)
         self.after(50, self._grab)
+
+    @property
+    def allow_export(self) -> bool:
+        """Czy wolno kopiować treść i zapisać pliki TXT/Markdown."""
+        return not self.blocked or bool(self.override_var.get())
+
+    def _update_state(self) -> None:
+        self.copy_button.configure(state="normal" if self.allow_export else "disabled")
+        if not self.allow_export:
+            self.copy_label.configure(text="Kopiowanie zablokowane – w tekście zostały nazwiska.")
+        elif self.copy_label.cget("text").startswith("Kopiowanie zablokowane"):
+            self.copy_label.configure(text="")
 
     def _grab(self) -> None:
         try:
@@ -287,6 +338,8 @@ class PreviewDialog(ctk.CTkToplevel):
         return self.tab_formats.get(self.tabs.get(), FORMAT_TXT)
 
     def _copy(self) -> None:
+        if not self.allow_export:
+            return
         self.clipboard_clear()
         self.clipboard_append(self.texts[self.current_format()])
         self.copy_label.configure(text="Skopiowano.")
@@ -318,6 +371,7 @@ class App(ctk.CTk):
         self.preview_var = ctk.BooleanVar(value=True)
         self.preview_dialog: PreviewDialog | None = None
         self.export_files: list[Path] = []
+        self.exports_skipped = False
         self._edited_originals: list[str] = []
         self.output_is_auto = True
         self.result_path: Path | None = None
@@ -667,56 +721,54 @@ class App(ctk.CTk):
         except Exception as exc:
             self.events.put(("error", f"Błąd podczas analizy dokumentu:\n{exc}"))
 
-    def _preview_worker(self, job: dict) -> None:
+    def _prepare_worker(self, job: dict) -> None:
+        """Anonimizacja w pamięci i walidacja wyniku – przed podglądem i przed zapisem czegokolwiek."""
+        participants, extras = job["participants"], job["extras"]
         try:
-            transcript = self.engine.preview(job["participants"], job["extras"], job["decisions"],
-                                             progress=lambda f, m: self._progress(0.45 + f * 0.1, "Przygotowanie podglądu…"))
-            self.events.put(("previewed", job, transcript))
-        except Exception as exc:
-            self.events.put(("error", f"Błąd podczas przygotowania podglądu:\n{exc}"))
-
-    def _start_run(self, job: dict) -> None:
-        self._set_busy(True, "Anonimizacja i zapis…")
-        threading.Thread(target=self._run_worker, args=(job,), daemon=True).start()
-
-    def _run_worker(self, job: dict) -> None:
-        output, participants, extras = job["output"], job["participants"], job["extras"]
-        try:
-            report = self.engine.anonymize(
-                output, participants, extras, job["decisions"], overwrite=job["overwrite"],
-                progress=lambda f, m: self._progress(0.45 + f * 0.45, m),
-            )
-            self._progress(0.93, "Walidacja pliku wynikowego…")
+            prepared = self.engine.prepare(participants, extras, job["decisions"],
+                                           progress=lambda f, m: self._progress(0.45 + f * 0.4, m))
+            self._progress(0.88, "Walidacja dokumentu wynikowego…")
             replacer = NameReplacer(participants, extras, keep_initial=self.engine.keep_initial)
-            expected = expected_turn_names(self.detection, participants)
-            validation = validate_output(output, self.detection.turns, expected, replacer)
+            validation = validate_output(job["output"], self.detection.turns, prepared.expected_names, replacer,
+                                         data=prepared.data)
+            transcript = self.engine.transcript(prepared)
+            if len(transcript.turns) != len(self.detection.turns):
+                validation.warnings.append(
+                    f"Treść tekstowa zawiera {len(transcript.turns)} wypowiedzi, a dokument źródłowy "
+                    f"{len(self.detection.turns)}. Sprawdź ją przed dalszym użyciem.")
+            self.events.put(("prepared", job, prepared, validation, transcript, replacer))
+        except Exception as exc:
+            self.events.put(("error", f"Błąd podczas anonimizacji:\n{exc}"))
+
+    def _save_worker(self, job: dict, prepared, validation, transcript, allow_export: bool) -> None:
+        """Zapisuje dokładnie ten dokument, który został zwalidowany (i pokazany w podglądzie)."""
+        output, participants, formats = job["output"], job["participants"], job["formats"]
+        try:
+            self._progress(0.92, "Zapisywanie dokumentu wynikowego…")
+            self.engine.save(prepared, output, overwrite=job["overwrite"])
             exports: list[Path] = []
-            if job["formats"]:
+            skipped = bool(formats) and not allow_export
+            if formats and allow_export:
                 self._progress(0.96, "Zapisywanie plików tekstowych…")
-                transcript = transcript_from_docx(output, expected, self.engine.dictionary)
                 try:
-                    exports = export_transcript(transcript, output, job["formats"])
+                    exports = export_transcript(transcript, output, formats)
                 except OSError as exc:
                     validation.errors.append(
                         f"Dokument Word zapisano, ale nie udało się zapisać plików tekstowych "
                         f"(może są otwarte w innym programie): {exc}")
-                if len(transcript.turns) != len(self.detection.turns):
-                    validation.warnings.append(
-                        f"Pliki tekstowe zawierają {len(transcript.turns)} wypowiedzi, a dokument źródłowy "
-                        f"{len(self.detection.turns)}. Sprawdź je przed dalszym użyciem.")
             # Imiona wskazane ręcznie, których nie było w słowniku, trafiają do słownika użytkownika
             try:
                 learned = learn_first_names(names_to_learn(participants, self._edited_originals, load_dictionary()))
             except OSError:
                 learned = []
-            report.learned_names = learned
-            self.events.put(("done", report, validation, participants, exports))
+            prepared.report.learned_names = learned
+            self.events.put(("done", prepared.report, validation, participants, exports, skipped))
         except FileExistsError as exc:
             self.events.put(("error", str(exc)))
         except PermissionError:
             self.events.put(("error", "Brak dostępu do pliku wynikowego. Zamknij go w programie Word i spróbuj ponownie."))
         except Exception as exc:
-            self.events.put(("error", f"Błąd podczas anonimizacji:\n{exc}"))
+            self.events.put(("error", f"Błąd podczas zapisu:\n{exc}"))
 
     # ---------------------------------------------------------- zdarzenia
     def _poll_events(self) -> None:
@@ -752,27 +804,28 @@ class App(ctk.CTk):
                     self.progress.set(0)
                     return
                 job["decisions"] = dialog.decisions
+            self.progress_label.configure(text="Anonimizacja…")
+            threading.Thread(target=self._prepare_worker, args=(job,), daemon=True).start()
+        elif kind == "prepared":
+            _, job, prepared, validation, transcript, replacer = event
+            allow_export = validation.passed
             if job["preview"]:
-                self.progress_label.configure(text="Przygotowanie podglądu…")
-                threading.Thread(target=self._preview_worker, args=(job,), daemon=True).start()
-            else:
-                self._start_run(job)
-        elif kind == "previewed":
-            _, job, transcript = event
-            self.progress_label.configure(text="Oczekiwanie na zatwierdzenie podglądu…")
-            files = [job["output"], *export_paths(job["output"], job["formats"])]
-            self.preview_dialog = PreviewDialog(self, transcript, job["formats"], files)
-            self.wait_window(self.preview_dialog)
-            accepted = self.preview_dialog.accepted
-            self.preview_dialog = None
-            if not accepted:
-                self._set_busy(False, "Zapis anulowany po podglądzie. Możesz poprawić imiona i spróbować ponownie.")
-                self.progress.set(0)
-                return
-            self._start_run(job)
+                self.progress_label.configure(text="Oczekiwanie na zatwierdzenie podglądu…")
+                files = [job["output"], *export_paths(job["output"], job["formats"])]
+                self.preview_dialog = PreviewDialog(self, transcript, job["formats"], files, validation, replacer)
+                self.wait_window(self.preview_dialog)
+                accepted, allow_export = self.preview_dialog.accepted, self.preview_dialog.allow_export
+                self.preview_dialog = None
+                if not accepted:
+                    self._set_busy(False, "Zapis anulowany po podglądzie. Możesz poprawić imiona i spróbować ponownie.")
+                    self.progress.set(0)
+                    return
+            threading.Thread(target=self._save_worker, args=(job, prepared, validation, transcript, allow_export),
+                             daemon=True).start()
         elif kind == "done":
-            _, report, validation, participants, exports = event
+            _, report, validation, participants, exports, skipped = event
             self.export_files = exports
+            self.exports_skipped = skipped
             self._show_result(report, validation, participants)
             self._set_busy(False, "Zakończono.")
             self.progress.set(1)
@@ -803,7 +856,11 @@ class App(ctk.CTk):
         if self.export_files:
             files += "Pliki tekstowe: " + ", ".join(str(path) for path in self.export_files) + "\n"
             if status == STATUS_FAILED:
-                files += "⚠ Walidacja wykryła problemy – sprawdź pliki tekstowe, zanim przekażesz je dalej.\n"
+                files += "⚠ Pliki tekstowe zapisano mimo problemów walidacji (zatwierdzone w podglądzie).\n"
+        if self.exports_skipped:
+            files += ("⚠ Pliki TXT/Markdown NIE zostały zapisane, bo walidacja wykryła problemy. Popraw anonimizację "
+                      "(np. dodaj nazwisko do usunięcia) albo włącz podgląd i świadomie zatwierdź pozostawione "
+                      "nazwiska.\n")
         self.report_box.insert("1.0", files + "\n" + learned + build_report_text(report, validation, participants))
         self.report_box.configure(state="disabled")
         self.result_path = report.output_path
@@ -818,6 +875,7 @@ class App(ctk.CTk):
         self.report_box.configure(state="disabled")
         self.result_path = None
         self.export_files = []
+        self.exports_skipped = False
         self.open_doc_button.configure(state="disabled")
         self.open_dir_button.configure(state="disabled")
         self.progress.set(0)
